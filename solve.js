@@ -68,7 +68,7 @@ function intern(oldLines, newLines) {
     }
     b[i] = id;
   }
-  return { a, b };
+  return { a, b, count: ids.size };
 }
 
 /**
@@ -111,10 +111,30 @@ function editRuns(A, aOff, aLen, B, bOff, bLen) {
       cap = next;
     }
     const prevStart = ((d - 1) * d) / 2;
-    for (let j = 0; j <= d; j++) {
+    // Slot j = 0 (diagonal -d): only the insertion predecessor (d-1, -d+1) exists.
+    {
+      const sIns = buf[prevStart];
+      if (sIns > 0 && sIns <= bLen - d + 1) {
+        let cx = sIns - 1;
+        const limit = aLen < bLen - d ? aLen : bLen - d;
+        const bBase = bOff + d;
+        while (cx < limit && A[aOff + cx] === B[bBase + cx]) cx++;
+        buf[rowStart] = cx + 1;
+        if (cx >= aLen && cx + d >= bLen) {
+          termD = d;
+          termJ = 0;
+          break;
+        }
+      }
+    }
+    // Slots 1..d-1: both predecessors. q walks the previous row's slots (deletion
+    // predecessor at q, insertion predecessor at q + 1); r walks this row's slots.
+    let q = prevStart;
+    let r = rowStart + 1;
+    for (let j = 1; j < d; j++, q++, r++) {
       const k = 2 * j - d;
-      const sDel = j > 0 ? buf[prevStart + j - 1] : 0;
-      const sIns = j < d ? buf[prevStart + j] : 0;
+      const sDel = buf[q];
+      const sIns = buf[q + 1];
       const canDel = sDel > 0 && sDel <= aLen;
       const canIns = sIns > 0 && sIns <= bLen + k + 1;
       let cx;
@@ -124,11 +144,28 @@ function editRuns(A, aOff, aLen, B, bOff, bLen) {
       const limit = aLen < bLen + k ? aLen : bLen + k;
       const bBase = bOff - k;
       while (cx < limit && A[aOff + cx] === B[bBase + cx]) cx++;
-      buf[rowStart + j] = cx + 1;
+      buf[r] = cx + 1;
       if (cx >= aLen && cx - k >= bLen) {
         termD = d;
         termJ = j;
         break;
+      }
+    }
+    if (termD >= 0) break;
+    // Slot j = d (diagonal d): only the deletion predecessor (d-1, d-1) exists.
+    {
+      const sDel = buf[prevStart + d - 1];
+      if (sDel > 0 && sDel <= aLen) {
+        let cx = sDel;
+        const limit = aLen < bLen + d ? aLen : bLen + d;
+        const bBase = bOff - d;
+        while (cx < limit && A[aOff + cx] === B[bBase + cx]) cx++;
+        buf[rowStart + d] = cx + 1;
+        if (cx >= aLen && cx - d >= bLen) {
+          termD = d;
+          termJ = d;
+          break;
+        }
       }
     }
   }
@@ -183,7 +220,7 @@ export function run(input) {
   const newLines = tokenize(input.new);
   const n = oldLines.length;
   const m = newLines.length;
-  const { a, b } = intern(oldLines, newLines);
+  const { a, b, count } = intern(oldLines, newLines);
   // The common prefix, then the common suffix of what is left.
   let prefix = 0;
   while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix++;
@@ -233,6 +270,11 @@ export function run(input) {
     if (prev !== undefined && c.o - (prev.o + prev.dels) <= 2 * CONTEXT) h.push(c);
     else hunks.push([c]);
   }
+  // A line's written form depends only on its op and its text, so cache it per line id:
+  // lines repeat through a text, and the patch writes many of them more than once.
+  const wKeep = new Array(count);
+  const wDel = new Array(count);
+  const wIns = new Array(count);
   const out = [`makefun-diff/1 old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
   for (const h of hunks) {
     const first = h[0];
@@ -245,12 +287,32 @@ export function run(input) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) out.push(written(OPS[KEEP], oldLines[at]));
-      for (let i = 0; i < c.dels; i++) out.push(written(OPS[DELETE], oldLines[c.o + i]));
-      for (let i = 0; i < c.ins; i++) out.push(written(OPS[INSERT], newLines[c.p + i]));
+      for (; at < c.o; at++) {
+        const id = a[at];
+        let s = wKeep[id];
+        if (s === undefined) s = wKeep[id] = written(OPS[KEEP], oldLines[at]);
+        out.push(s);
+      }
+      for (let i = 0; i < c.dels; i++) {
+        const id = a[c.o + i];
+        let s = wDel[id];
+        if (s === undefined) s = wDel[id] = written(OPS[DELETE], oldLines[c.o + i]);
+        out.push(s);
+      }
+      for (let i = 0; i < c.ins; i++) {
+        const id = b[c.p + i];
+        let s = wIns[id];
+        if (s === undefined) s = wIns[id] = written(OPS[INSERT], newLines[c.p + i]);
+        out.push(s);
+      }
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) out.push(written(OPS[KEEP], oldLines[at]));
+    for (; at < oldEnd; at++) {
+      const id = a[at];
+      let s = wKeep[id];
+      if (s === undefined) s = wKeep[id] = written(OPS[KEEP], oldLines[at]);
+      out.push(s);
+    }
   }
   return out.join('');
 }
