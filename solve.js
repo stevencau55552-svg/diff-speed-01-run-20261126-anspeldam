@@ -75,21 +75,24 @@ function intern(oldLines, newLines) {
  * The edit runs of the middle slices A[aOff, aOff+aLen) into B[bOff, bOff+bLen):
  * an array of [kind, count] in order, kind one of KEEP/DELETE/INSERT, consecutive
  * runs of one kind merged. The header's rule, on integer line ids.
+ *
+ * The search's table lives in one Int32Array, triangular: the cell for edit count d
+ * and diagonal k = -d, -d+2, ..., d (slot j = (k + d) / 2) is at d(d+1)/2 + j and
+ * holds one more than the furthest old position (old lines consumed) a path of d
+ * edits reaches on k after its snake; 0 means no path of d edits reaches k. The
+ * buffer grows by doubling; a fresh buffer is all zeros, so unwritten cells read
+ * as unreachable with no clearing pass.
  */
 function editRuns(A, aOff, aLen, B, bOff, bLen) {
-  // rows[d] holds, per diagonal k = -d, -d+2, ..., d (slot j = (k + d) / 2), the furthest
-  // old position (old lines consumed) a path of d edits reaches on k after its snake,
-  // or -1 when no path of d edits reaches k.
-  const rows = [];
+  let cap = 1 << 16;
+  let buf = new Int32Array(cap);
   let x = 0;
   let y = 0;
   while (x < aLen && y < bLen && A[aOff + x] === B[bOff + y]) {
     x++;
     y++;
   }
-  const row0 = new Int32Array(1);
-  row0[0] = x;
-  rows.push(row0);
+  buf[0] = x + 1;
   let termD = -1;
   let termJ = -1;
   if (x >= aLen && y >= bLen) {
@@ -98,27 +101,31 @@ function editRuns(A, aOff, aLen, B, bOff, bLen) {
   }
   const maxD = aLen + bLen;
   for (let d = 1; d <= maxD && termD < 0; d++) {
-    const prev = rows[d - 1];
-    const row = new Int32Array(d + 1).fill(-1);
-    rows.push(row);
+    const rowStart = (d * (d + 1)) / 2;
+    if (rowStart + d + 1 > cap) {
+      let next = cap * 2;
+      while (rowStart + d + 1 > next) next *= 2;
+      const grown = new Int32Array(next);
+      grown.set(buf);
+      buf = grown;
+      cap = next;
+    }
+    const prevStart = ((d - 1) * d) / 2;
     for (let j = 0; j <= d; j++) {
       const k = 2 * j - d;
-      const delX = j > 0 ? prev[j - 1] : -1;
-      const insX = j < d ? prev[j] : -1;
-      const canDel = delX >= 0 && delX < aLen;
-      const canIns = insX >= 0 && insX - k <= bLen;
-      let x0;
-      if (canDel && (!canIns || delX + 1 >= insX)) x0 = delX + 1;
-      else if (canIns) x0 = insX;
+      const sDel = j > 0 ? buf[prevStart + j - 1] : 0;
+      const sIns = j < d ? buf[prevStart + j] : 0;
+      const canDel = sDel > 0 && sDel <= aLen;
+      const canIns = sIns > 0 && sIns <= bLen + k + 1;
+      let cx;
+      if (canDel && (!canIns || sDel + 1 >= sIns)) cx = sDel;
+      else if (canIns) cx = sIns - 1;
       else continue;
-      let cx = x0;
-      let cy = x0 - k;
-      while (cx < aLen && cy < bLen && A[aOff + cx] === B[bOff + cy]) {
-        cx++;
-        cy++;
-      }
-      row[j] = cx;
-      if (cx >= aLen && cy >= bLen) {
+      const limit = aLen < bLen + k ? aLen : bLen + k;
+      const bBase = bOff - k;
+      while (cx < limit && A[aOff + cx] === B[bBase + cx]) cx++;
+      buf[rowStart + j] = cx + 1;
+      if (cx >= aLen && cx - k >= bLen) {
         termD = d;
         termJ = j;
         break;
@@ -126,29 +133,28 @@ function editRuns(A, aOff, aLen, B, bOff, bLen) {
     }
   }
   if (termD < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
-  // Backtrack the rows with the same choice rule, collecting the steps in reverse.
+  // Backtrack the table with the same choice rule, collecting the steps in reverse.
   const rev = [];
   let d = termD;
   let j = termJ;
-  x = rows[d][j];
+  x = buf[(d * (d + 1)) / 2 + j] - 1;
   while (d > 0) {
     const k = 2 * j - d;
-    const prev = rows[d - 1];
-    const delX = j > 0 ? prev[j - 1] : -1;
-    const insX = j < d ? prev[j] : -1;
-    const canDel = delX >= 0 && delX < aLen;
-    const canIns = insX >= 0 && insX - k <= bLen;
-    if (canDel && (!canIns || delX + 1 >= insX)) {
-      const x0 = delX + 1;
-      if (x > x0) rev.push([KEEP, x - x0]);
+    const prevStart = ((d - 1) * d) / 2;
+    const sDel = j > 0 ? buf[prevStart + j - 1] : 0;
+    const sIns = j < d ? buf[prevStart + j] : 0;
+    const canDel = sDel > 0 && sDel <= aLen;
+    const canIns = sIns > 0 && sIns <= bLen + k + 1;
+    if (canDel && (!canIns || sDel + 1 >= sIns)) {
+      if (x > sDel) rev.push([KEEP, x - sDel]);
       rev.push([DELETE, 1]);
-      x = delX;
+      x = sDel - 1;
       j = j - 1;
     } else {
-      const x0 = insX;
+      const x0 = sIns - 1;
       if (x > x0) rev.push([KEEP, x - x0]);
       rev.push([INSERT, 1]);
-      x = insX;
+      x = x0;
     }
     d--;
   }
