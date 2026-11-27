@@ -18,9 +18,9 @@
 //
 // Speed: lines are interned to integer ids once per case (nothing is cached between
 // cases), so every comparison in the search is an integer compare; the search stores the
-// furthest old position of every (d, diagonal) cell in Int32Array rows instead of path
-// objects, and the script is recovered by backtracking those rows with the same choice
-// rule. No dependencies.
+// furthest old position of every (d, diagonal) cell in one triangular Int32Array instead
+// of path objects, and the script is recovered by backtracking that table with the same
+// choice rule. No dependencies.
 
 const KEEP = 0;
 const DELETE = 1;
