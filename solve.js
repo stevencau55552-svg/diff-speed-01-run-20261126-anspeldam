@@ -16,11 +16,14 @@
 // kept lines of context, runs at most 6 kept lines apart sharing a hunk, a line with no
 // trailing newline written with one and followed by a "%" line).
 //
-// Speed: lines are interned to integer ids once per case (nothing is cached between
-// cases), so every comparison in the search is an integer compare; the search stores the
-// furthest old position of every (d, diagonal) cell in one triangular Int32Array instead
-// of path objects, and the script is recovered by backtracking that table with the same
-// choice rule. No dependencies.
+// Speed: each text is tokenized and its lines interned to integer ids in one pass (nothing
+// is cached between cases), so every comparison in the search is an integer compare; the
+// search stores the furthest old position of every (d, diagonal) cell in one triangular
+// typed array instead of path objects — Uint16 when the old slice fits (a stored value is
+// an old position plus one), Int32 otherwise — walks the slices through subarray views,
+// carries each slot's deletion predecessor over from the previous slot's insertion
+// predecessor, and tracks the diagonal bounds incrementally; the script is recovered by
+// backtracking that table with the same choice rule. No dependencies.
 
 const KEEP = 0;
 const DELETE = 1;
@@ -28,47 +31,30 @@ const INSERT = 2;
 const OPS = ['=', '-', '+'];
 const CONTEXT = 3;
 
-/** A text's lines, each with its "\n" (the last one without, when the text does not end in one). */
-function tokenize(text) {
-  const lines = [];
+/** Tokenize one text (lines cut after every "\n", the last one without when the text does not
+ *  end in one) and intern its lines in the same pass: lines collects the line strings (the
+ *  patch writes them), arr their ids (equal lines, same id). */
+function tokenizeIntern(text, lines, arr, ids) {
   const len = text.length;
   let start = 0;
   while (start < len) {
     const nl = text.indexOf('\n', start);
+    let line;
     if (nl === -1) {
-      lines.push(text.slice(start));
+      line = text.slice(start);
+      lines.push(line);
+      let id = ids.get(line);
+      if (id === undefined) { id = ids.size; ids.set(line, id); }
+      arr.push(id);
       break;
     }
-    lines.push(text.slice(start, nl + 1));
+    line = text.slice(start, nl + 1);
+    lines.push(line);
+    let id = ids.get(line);
+    if (id === undefined) { id = ids.size; ids.set(line, id); }
+    arr.push(id);
     start = nl + 1;
   }
-  return lines;
-}
-
-/** The lines of both texts as integer ids (equal lines, same id), with the line strings kept for the patch. */
-function intern(oldLines, newLines) {
-  const ids = new Map();
-  const a = new Int32Array(oldLines.length);
-  const b = new Int32Array(newLines.length);
-  for (let i = 0; i < oldLines.length; i++) {
-    const line = oldLines[i];
-    let id = ids.get(line);
-    if (id === undefined) {
-      id = ids.size;
-      ids.set(line, id);
-    }
-    a[i] = id;
-  }
-  for (let i = 0; i < newLines.length; i++) {
-    const line = newLines[i];
-    let id = ids.get(line);
-    if (id === undefined) {
-      id = ids.size;
-      ids.set(line, id);
-    }
-    b[i] = id;
-  }
-  return { a, b, count: ids.size };
 }
 
 /**
@@ -76,7 +62,7 @@ function intern(oldLines, newLines) {
  * an array of [kind, count] in order, kind one of KEEP/DELETE/INSERT, consecutive
  * runs of one kind merged. The header's rule, on integer line ids.
  *
- * The search's table lives in one Int32Array, triangular: the cell for edit count d
+ * The search's table lives in one typed array, triangular: the cell for edit count d
  * and diagonal k = -d, -d+2, ..., d (slot j = (k + d) / 2) is at d(d+1)/2 + j and
  * holds one more than the furthest old position (old lines consumed) a path of d
  * edits reaches on k after its snake; 0 means no path of d edits reaches k. The
@@ -84,11 +70,14 @@ function intern(oldLines, newLines) {
  * as unreachable with no clearing pass.
  */
 function editRuns(A, aOff, aLen, B, bOff, bLen) {
-  let cap = 1 << 16;
-  let buf = new Int32Array(cap);
+  const Av = A.subarray(aOff, aOff + aLen);
+  const Bv = B.subarray(bOff, bOff + bLen);
+  let cap = 1 << 18;
+  const Buf = aLen <= 65533 ? Uint16Array : Int32Array;
+  let buf = new Buf(cap);
   let x = 0;
   let y = 0;
-  while (x < aLen && y < bLen && A[aOff + x] === B[bOff + y]) {
+  while (x < aLen && y < bLen && Av[x] === Bv[y]) {
     x++;
     y++;
   }
@@ -105,7 +94,7 @@ function editRuns(A, aOff, aLen, B, bOff, bLen) {
     if (rowStart + d + 1 > cap) {
       let next = cap * 2;
       while (rowStart + d + 1 > next) next *= 2;
-      const grown = new Int32Array(next);
+      const grown = new Buf(next);
       grown.set(buf);
       buf = grown;
       cap = next;
@@ -117,8 +106,7 @@ function editRuns(A, aOff, aLen, B, bOff, bLen) {
       if (sIns > 0 && sIns <= bLen - d + 1) {
         let cx = sIns - 1;
         const limit = aLen < bLen - d ? aLen : bLen - d;
-        const bBase = bOff + d;
-        while (cx < limit && A[aOff + cx] === B[bBase + cx]) cx++;
+        while (cx < limit && Av[cx] === Bv[cx + d]) cx++;
         buf[rowStart] = cx + 1;
         if (cx >= aLen && cx + d >= bLen) {
           termD = d;
@@ -127,23 +115,29 @@ function editRuns(A, aOff, aLen, B, bOff, bLen) {
         }
       }
     }
-    // Slots 1..d-1: both predecessors. q walks the previous row's slots (deletion
-    // predecessor at q, insertion predecessor at q + 1); r walks this row's slots.
-    let q = prevStart;
+    // Slots 1..d-1: both predecessors. sDel carries over: this slot's deletion
+    // predecessor is the previous slot's insertion predecessor (buf[prevStart + j - 1]);
+    // bound = bLen + k walks with k, two per slot.
+    let sDel = buf[prevStart];
+    let q = prevStart + 1;
     let r = rowStart + 1;
-    for (let j = 1; j < d; j++, q++, r++) {
-      const k = 2 * j - d;
-      const sDel = buf[q];
-      const sIns = buf[q + 1];
-      const canDel = sDel > 0 && sDel <= aLen;
-      const canIns = sIns > 0 && sIns <= bLen + k + 1;
+    let k = 2 - d;
+    let bound = bLen + k;
+    for (let j = 1; j < d; j++, q++, r++, k += 2, bound += 2) {
+      const sIns = buf[q];
+      const xi = sIns - 1;
       let cx;
-      if (canDel && (!canIns || sDel + 1 >= sIns)) cx = sDel;
-      else if (canIns) cx = sIns - 1;
-      else continue;
-      const limit = aLen < bLen + k ? aLen : bLen + k;
-      const bBase = bOff - k;
-      while (cx < limit && A[aOff + cx] === B[bBase + cx]) cx++;
+      if (sDel > 0 && sDel <= aLen) {
+        cx = sIns > 0 && sIns <= bound + 1 && xi > sDel ? xi : sDel;
+      } else if (sIns > 0 && sIns <= bound + 1) {
+        cx = xi;
+      } else {
+        sDel = sIns;
+        continue;
+      }
+      sDel = sIns;
+      const limit = aLen < bound ? aLen : bound;
+      while (cx < limit && Av[cx] === Bv[cx - k]) cx++;
       buf[r] = cx + 1;
       if (cx >= aLen && cx - k >= bLen) {
         termD = d;
@@ -158,8 +152,7 @@ function editRuns(A, aOff, aLen, B, bOff, bLen) {
       if (sDel > 0 && sDel <= aLen) {
         let cx = sDel;
         const limit = aLen < bLen + d ? aLen : bLen + d;
-        const bBase = bOff - d;
-        while (cx < limit && A[aOff + cx] === B[bBase + cx]) cx++;
+        while (cx < limit && Av[cx] === Bv[cx - d]) cx++;
         buf[rowStart + d] = cx + 1;
         if (cx >= aLen && cx - d >= bLen) {
           termD = d;
@@ -216,11 +209,18 @@ export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  const oldLines = tokenize(input.old);
-  const newLines = tokenize(input.new);
+  const ids = new Map();
+  const oldLines = [];
+  const newLines = [];
+  const aArr = [];
+  const bArr = [];
+  tokenizeIntern(input.old, oldLines, aArr, ids);
+  tokenizeIntern(input.new, newLines, bArr, ids);
   const n = oldLines.length;
   const m = newLines.length;
-  const { a, b, count } = intern(oldLines, newLines);
+  const a = Int32Array.from(aArr);
+  const b = Int32Array.from(bArr);
+  const count = ids.size;
   // The common prefix, then the common suffix of what is left.
   let prefix = 0;
   while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix++;
